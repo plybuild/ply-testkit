@@ -5,10 +5,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/plybuild/ply-testkit/internal/testsupport"
 )
 
 func TestCeilingReturnsTheCeilingStoredWithTheToken(t *testing.T) {
-	root := t.TempDir()
+	root := testsupport.PhysicalPath(t, t.TempDir())
 	const ceiling = "/ceiling with: colon"
 	value, err := Mark(root, ceiling)
 	if err != nil {
@@ -77,7 +79,7 @@ func TestCeilingRejectsMarkersThatDoNotMatchALiveRoot(t *testing.T) {
 		}, "marker mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			value := tc.prepare(t, t.TempDir())
+			value := tc.prepare(t, testsupport.PhysicalPath(t, t.TempDir()))
 			got, err := Ceiling(value)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Ceiling(%q) = %q, %v; want an error containing %q", value, got, err, tc.want)

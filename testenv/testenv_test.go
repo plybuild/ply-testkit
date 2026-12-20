@@ -107,7 +107,7 @@ func TestIsolateUsesPhysicalPathsAndRestoresEnvironment(t *testing.T) {
 }
 
 func TestIsolatePreservesEffectiveGoEnvironment(t *testing.T) {
-	dir := t.TempDir()
+	dir := testsupport.PhysicalPath(t, t.TempDir())
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("XDG_CACHE_HOME", dir)

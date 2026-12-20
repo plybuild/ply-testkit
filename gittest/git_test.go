@@ -172,7 +172,7 @@ func TestPrivateHomeIsRemovedFromTemporaryDirectory(t *testing.T) {
 		{"TMPDIR without GOTMPDIR", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, tmp, gotmp := t.TempDir(), t.TempDir(), t.TempDir()
+			repo, tmp, gotmp := testsupport.PhysicalPath(t, t.TempDir()), testsupport.PhysicalPath(t, t.TempDir()), testsupport.PhysicalPath(t, t.TempDir())
 			t.Setenv("TMPDIR", tmp)
 			t.Setenv("GOTMPDIR", gotmp)
 			want := gotmp

@@ -12,12 +12,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/plybuild/ply-testkit/internal/testsupport"
 	"github.com/plybuild/ply-testkit/testenv"
 )
 
 // A stand-in for the go command records each invocation in a separate file.
 func TestRecipeRunsUncachedTestsAndReportsBothLoads(t *testing.T) {
-	bin := t.TempDir()
+	bin := testsupport.PhysicalPath(t, t.TempDir())
 	const body = `#!/bin/sh
 set -eu
 if test "$1" = version; then echo "go version go-test os/arch"; exit 0; fi
@@ -31,7 +32,7 @@ echo call >> "$RUN_DIR/calls"
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	runDir := t.TempDir()
+	runDir := testsupport.PhysicalPath(t, t.TempDir())
 	t.Setenv("RUN_DIR", runDir)
 	var out bytes.Buffer
 	var started atomic.Int32

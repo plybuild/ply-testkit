@@ -18,6 +18,11 @@ arguments, working directory, PID and process group ID.
 
 Call `Dispatch` before application-command guards in `TestMain`. Wait for the children you start before the test ends. Every invocation of a fixture records its call before writing the reply.
 
+Every invocation runs the test binary. When `GORACE` is unset, the fixture sets
+`GORACE=atexit_sleep_ms=0` for that invocation, so a test binary built with the
+race detector exits without its one-second sleep. A `GORACE` the caller sets,
+also an empty one, is kept.
+
 Use `testenv.IsolateMain` to reuse identical launchers across tests and reduce startup costs in suites with many fixtures.
 
 Other fixtures in the same process can share the file returned by `Path()`. Do not modify it. Create a separate file to test a non-executable command. You can symlink to `Path()`. Copying or hard-linking the executable to another directory breaks its association with the fixture.

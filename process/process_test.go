@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/plybuild/ply-testkit/internal/testsupport"
 	"github.com/plybuild/ply-testkit/wait"
 )
 
@@ -32,11 +33,9 @@ func TestMain(m *testing.M) {
 }
 
 func TestRejectReexecStopsApplicationCommand(t *testing.T) {
-	cmd := exec.Command(os.Args[0], "serve")
-	cmd.Env = append(os.Environ(), "TEST_GUARD_CHILD=1")
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "serve") {
-		t.Fatalf("guard: %v %s", err, out)
+	child := testsupport.Run(t, append(os.Environ(), "TEST_GUARD_CHILD=1"), "serve")
+	if child.ExitCode == 0 || !strings.Contains(child.Output, "serve") {
+		t.Fatalf("guard: exit code %d: %s", child.ExitCode, child.Output)
 	}
 }
 
@@ -108,26 +107,6 @@ func TestCleanupKillsOrphanedChild(t *testing.T) {
 	}
 }
 
-// fatalRecorder records the first fatal failure and ends the subtest as
-// skipped, so the parent can inspect the failure. Later fatal failures, such
-// as one from cleanup, fail the test as usual.
-type fatalRecorder struct {
-	*testing.T
-	message string
-}
-
-func (r *fatalRecorder) Fatal(args ...any) { r.stop(fmt.Sprint(args...)) }
-
-func (r *fatalRecorder) Fatalf(format string, args ...any) { r.stop(fmt.Sprintf(format, args...)) }
-
-func (r *fatalRecorder) stop(message string) {
-	if r.message != "" {
-		r.T.Fatal(message)
-	}
-	r.message = message
-	r.T.SkipNow()
-}
-
 func TestWaitReturnsExitStatusRepeatedly(t *testing.T) {
 	var pgid int
 	t.Run("leader", func(t *testing.T) {
@@ -161,17 +140,18 @@ func TestWaitReportsSignalledLeader(t *testing.T) {
 
 func TestWaitFailsAtLimitAndCleanupStillRemovesGroup(t *testing.T) {
 	var pgid int
-	var r *fatalRecorder
+	var message string
+	var failed bool
 	t.Run("leader", func(t *testing.T) {
-		r = &fatalRecorder{T: t}
-		cmd := exec.Command("sleep", "120")
-		g := Start(r, cmd)
-		pgid = cmd.Process.Pid
-		g.Wait(50 * time.Millisecond)
-		t.Error("Wait returned while the leader was running")
+		message, failed = testsupport.CatchFatal(t, func(t testing.TB) {
+			cmd := exec.Command("sleep", "120")
+			g := Start(t, cmd)
+			pgid = cmd.Process.Pid
+			g.Wait(50 * time.Millisecond)
+		})
 	})
-	if !strings.Contains(r.message, "50ms") {
-		t.Fatalf("missing limit in failure: %q", r.message)
+	if !failed || !strings.Contains(message, "50ms") {
+		t.Fatalf("Wait while the leader was running: failed %v: %q", failed, message)
 	}
 	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("group %d: %v", pgid, err)
@@ -221,14 +201,9 @@ func startProductGroup(t *testing.T, name string, args ...string) *exec.Cmd {
 func TestWaitGoneLeavesLiveGroupAlone(t *testing.T) {
 	cmd := startProductGroup(t, "sleep", "120")
 	pgid := cmd.Process.Pid
-	var r *fatalRecorder
-	t.Run("wait", func(t *testing.T) {
-		r = &fatalRecorder{T: t}
-		WaitGone(r, pgid, 20*time.Millisecond)
-		t.Error("WaitGone returned while the group was alive")
-	})
-	if !strings.Contains(r.message, strconv.Itoa(pgid)) || !strings.Contains(r.message, "group still exists") {
-		t.Fatalf("missing group or probe in failure: %q", r.message)
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) { WaitGone(t, pgid, 20*time.Millisecond) })
+	if !failed || !strings.Contains(message, strconv.Itoa(pgid)) || !strings.Contains(message, "group still exists") {
+		t.Fatalf("WaitGone while the group was alive: failed %v: %q", failed, message)
 	}
 	if err := syscall.Kill(pgid, 0); err != nil {
 		t.Fatalf("WaitGone disturbed the group: %v", err)
@@ -239,14 +214,9 @@ func TestWaitGoneTreatsZombieOnlyGroupAsPresent(t *testing.T) {
 	cmd := startProductGroup(t, "true")
 	pgid := cmd.Process.Pid
 	waitForZombie(t, pgid)
-	var r *fatalRecorder
-	t.Run("zombie", func(t *testing.T) {
-		r = &fatalRecorder{T: t}
-		WaitGone(r, pgid, 20*time.Millisecond)
-		t.Error("WaitGone returned while the leader was unreaped")
-	})
-	if !strings.Contains(r.message, strconv.Itoa(pgid)) || !strings.Contains(r.message, "timed out") || !strings.Contains(r.message, "EPERM") {
-		t.Fatalf("expected timeout with EPERM probe: %q", r.message)
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) { WaitGone(t, pgid, 20*time.Millisecond) })
+	if !failed || !strings.Contains(message, strconv.Itoa(pgid)) || !strings.Contains(message, "timed out") || !strings.Contains(message, "EPERM") {
+		t.Fatalf("WaitGone while the leader was unreaped: failed %v: %q", failed, message)
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
@@ -384,20 +354,17 @@ func TestStartRejectsStdioThatIsNotAFile(t *testing.T) {
 		{"Stdout", func(c *exec.Cmd) { c.Stdout = new(bytes.Buffer) }},
 		{"Stderr", func(c *exec.Cmd) { c.Stderr = new(bytes.Buffer) }},
 	} {
-		cmd := exec.Command("true")
-		tc.set(cmd)
-		var r *fatalRecorder
 		t.Run(tc.field, func(t *testing.T) {
-			r = &fatalRecorder{T: t}
-			Start(r, cmd)
-			t.Error("Start accepted a stdio value that is not a file")
+			cmd := exec.Command("true")
+			tc.set(cmd)
+			message, failed := testsupport.CatchFatal(t, func(t testing.TB) { Start(t, cmd) })
+			if !failed || !strings.Contains(message, "cmd."+tc.field) || !strings.Contains(message, "t.TempDir()") || !strings.Contains(message, "os.Pipe") {
+				t.Errorf("failed %v: unclear rejection %q", failed, message)
+			}
+			if cmd.Process != nil {
+				t.Error("started the process")
+			}
 		})
-		if !strings.Contains(r.message, "cmd."+tc.field) || !strings.Contains(r.message, "t.TempDir()") || !strings.Contains(r.message, "os.Pipe") {
-			t.Errorf("%s: unclear rejection %q", tc.field, r.message)
-		}
-		if cmd.Process != nil {
-			t.Errorf("%s: started the process", tc.field)
-		}
 	}
 }
 
@@ -485,18 +452,15 @@ func TestStartRejectsCommandWithCancel(t *testing.T) {
 			return cmd
 		}(),
 	} {
-		var r *fatalRecorder
 		t.Run(name, func(t *testing.T) {
-			r = &fatalRecorder{T: t}
-			Start(r, cmd)
-			t.Error("Start accepted a command with Cancel")
+			message, failed := testsupport.CatchFatal(t, func(t testing.TB) { Start(t, cmd) })
+			if !failed || !strings.Contains(message, "cmd.Cancel") || !strings.Contains(message, "Wait(limit)") || !strings.Contains(message, "cleanup") {
+				t.Errorf("failed %v: unclear rejection %q", failed, message)
+			}
+			if cmd.Process != nil {
+				t.Error("started the process")
+			}
 		})
-		if !strings.Contains(r.message, "cmd.Cancel") || !strings.Contains(r.message, "Wait(limit)") || !strings.Contains(r.message, "cleanup") {
-			t.Errorf("%s: unclear rejection %q", name, r.message)
-		}
-		if cmd.Process != nil {
-			t.Errorf("%s: started the process", name)
-		}
 	}
 }
 
@@ -516,15 +480,6 @@ func TestWaitLeavesFileOutputComplete(t *testing.T) {
 	}
 }
 
-type cleanupErrors struct {
-	*testing.T
-	lines []string
-}
-
-func (r *cleanupErrors) Errorf(format string, args ...any) {
-	r.lines = append(r.lines, fmt.Sprintf(format, args...))
-}
-
 func TestCleanupReportsSignalOutcomeWhenWaitBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		want string
@@ -539,7 +494,7 @@ func TestCleanupReportsSignalOutcomeWhenWaitBlocks(t *testing.T) {
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				r := &cleanupErrors{T: t}
+				r := &testsupport.Recorder{T: t}
 				calls := 0
 				g := &Group{t: r, pgid: 42, gone: tc.gone, exited: make(chan struct{}), kill: func(pid int, sig syscall.Signal) error {
 					calls++
@@ -549,7 +504,8 @@ func TestCleanupReportsSignalOutcomeWhenWaitBlocks(t *testing.T) {
 					return tc.err
 				}}
 				g.cleanup()
-				last := r.lines[len(r.lines)-1]
+				_, reported := r.Finish()
+				last := reported[len(reported)-1]
 				for _, part := range []string{"42", "10s", "cmd.Wait has not returned", tc.want} {
 					if !strings.Contains(last, part) {
 						t.Errorf("missing %q in %q", part, last)
@@ -600,4 +556,86 @@ func TestCleanupToleratesPermissionErrorForReapedGroup(t *testing.T) {
 	if !slices.Equal(signals, []syscall.Signal{syscall.SIGKILL, 0}) {
 		t.Fatal(signals)
 	}
+}
+
+func TestCleanupOfReapedGroupReportsUnexpectedErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		killErr error
+		waitErr error
+		want    []string
+	}{
+		{"kill error", syscall.EIO, nil, []string{fmt.Sprintf("kill group %d: %v", fakeGroupID, syscall.EIO)}},
+		{"wait error", syscall.ESRCH, errors.New("copy output: broken"), []string{fmt.Sprintf("wait for group leader %d: copy output: broken", fakeGroupID)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &testsupport.Recorder{T: t}
+			exited := make(chan struct{})
+			close(exited)
+			g := &Group{t: r, pgid: fakeGroupID, exited: exited, err: tc.waitErr, kill: func(_ int, sig syscall.Signal) error {
+				if sig == syscall.SIGKILL {
+					return tc.killErr
+				}
+				return syscall.ESRCH
+			}}
+			g.cleanup()
+			if _, reported := r.Finish(); !slices.Equal(reported, tc.want) {
+				t.Fatalf("errors %q, want %q", reported, tc.want)
+			}
+		})
+	}
+}
+
+func TestWaitGoneFailsOnUnexpectedProbeError(t *testing.T) {
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) {
+		waitGone(t, fakeGroupID, 10*time.Second, func(int, syscall.Signal) error { return syscall.EINVAL })
+	})
+	if want := fmt.Sprintf("probe process group %d: %v", fakeGroupID, syscall.EINVAL); !failed || message != want {
+		t.Fatalf("failed %v: %q, want %q", failed, message, want)
+	}
+}
+
+func TestWaitFailsWhenCmdWaitFails(t *testing.T) {
+	// Wait on a command that never started fails without an exit status.
+	g := &Group{pgid: fakeGroupID, exited: make(chan struct{})}
+	g.reap(exec.Command("true"))
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) {
+		g.t = t
+		g.Wait(0)
+	})
+	if want := fmt.Sprintf("wait for group leader %d: exec: not started", fakeGroupID); !failed || message != want {
+		t.Fatalf("failed %v: %q, want %q", failed, message, want)
+	}
+}
+
+func TestStartFailsWhenCommandCannotStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing")
+	cmd := exec.Command(path)
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) { Start(t, cmd) })
+	if !failed || !strings.HasPrefix(message, "start process group: ") || !strings.Contains(message, path) || !strings.Contains(message, syscall.ENOENT.Error()) {
+		t.Fatalf("failed %v: %q", failed, message)
+	}
+}
+
+func TestStartKeepsCallerAttributesAndLeadsOwnGroup(t *testing.T) {
+	stdin, release, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	defer release.Close()
+	cred := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), NoSetGroups: true}
+	cmd := exec.Command("cat")
+	cmd.Stdin = stdin
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred, Pgid: syscall.Getpgrp()}
+	g := Start(t, cmd)
+	if cmd.SysProcAttr.Credential != cred {
+		t.Errorf("credential %v, want the caller's %v", cmd.SysProcAttr.Credential, cred)
+	}
+	pid := cmd.Process.Pid
+	if group, err := syscall.Getpgid(pid); err != nil || group != pid {
+		t.Errorf("leader %d in group %d, %v; want its own group", pid, group, err)
+	}
+	release.Close()
+	g.Wait(10 * time.Second)
 }

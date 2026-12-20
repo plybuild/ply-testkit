@@ -129,6 +129,9 @@ func TestCommandReply(t *testing.T) {
 
 ### testenv
 
+`IsolateMain` runs the `go` command, so `go` must be on `PATH`, also when
+you run a prebuilt test binary.
+
 ```go
 package example_test
 
@@ -170,7 +173,7 @@ Run this module's tests with a `TMPDIR` whose physical path is at most 75 bytes.
 
 ```sh
 go vet ./...
-go test ./...
+go test -race -timeout=5m ./...
 ```
 
 ## Contributing

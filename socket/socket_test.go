@@ -7,43 +7,32 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/plybuild/ply-testkit/internal/testsupport"
 )
 
-// fatalRecorder records the first fatal failure and stops only the goroutine
-// that reported it.
-type fatalRecorder struct {
-	*testing.T
-	message string
-	failed  bool
-}
-
-func (r *fatalRecorder) Fatal(args ...any) { r.stop(fmt.Sprint(args...)) }
-
-func (r *fatalRecorder) Fatalf(format string, args ...any) { r.stop(fmt.Sprintf(format, args...)) }
-
-func (r *fatalRecorder) stop(message string) {
-	r.failed, r.message = true, message
-	runtime.Goexit()
-}
-
-func physicalTempDir(t *testing.T) string {
+// symlinkedTempDir points TMPDIR at a symlink, in a directory of its own, to
+// the physical form of the caller's TMPDIR, and GOTMPDIR at another
+// directory, and returns that physical TMPDIR. Dir then needs no more room
+// than with the caller's TMPDIR.
+func symlinkedTempDir(t *testing.T) string {
 	t.Helper()
-	abs, err := filepath.Abs(os.TempDir())
-	if err != nil {
+	physical := testsupport.PhysicalPath(t, os.TempDir())
+	link := filepath.Join(t.TempDir(), "l")
+	if err := os.Symlink(physical, link); err != nil {
 		t.Fatal(err)
 	}
-	dir, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return dir
+	other := t.TempDir()
+	t.Setenv("TMPDIR", link)
+	t.Setenv("GOTMPDIR", other)
+	return physical
 }
 
 func TestDirFitsLongestSocket(t *testing.T) {
 	const longest = "s/service/state/sock"
+	physical := symlinkedTempDir(t)
 	var dir string
 	t.Run("listener", func(t *testing.T) {
 		dir = Dir(t, longest)
@@ -53,8 +42,15 @@ func TestDirFitsLongestSocket(t *testing.T) {
 		if resolved, err := filepath.EvalSymlinks(dir); err != nil || resolved != dir {
 			t.Fatalf("directory %q resolves to %q, %v", dir, resolved, err)
 		}
-		if !strings.HasPrefix(dir, physicalTempDir(t)+string(os.PathSeparator)) {
-			t.Fatalf("directory %q outside %q", dir, physicalTempDir(t))
+		if parent := filepath.Dir(dir); parent != physical {
+			t.Fatalf("directory %q is in %q, want the physical TMPDIR %q", dir, parent, physical)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0700 {
+			t.Fatalf("directory %q has mode %v, want %v", dir, mode, os.FileMode(0700))
 		}
 		path := filepath.Join(dir, longest)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -77,26 +73,17 @@ func TestDirFitsLongestSocket(t *testing.T) {
 }
 
 func TestDirRejectsLayoutBeyondLimit(t *testing.T) {
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := testsupport.PhysicalPath(t, t.TempDir())
 	long := filepath.Join(base, strings.Repeat("d", 90))
 	if err := os.Mkdir(long, 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", long)
 	const longest = "s/service/state/sock"
-	r := &fatalRecorder{T: t}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		Dir(r, longest)
-	}()
-	<-done
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) { Dir(t, longest) })
 	need := len(long) + len("/xxxxxx/") + len(longest)
-	if !r.failed || !strings.Contains(r.message, fmt.Sprintf("%d bytes", need)) || !strings.Contains(r.message, fmt.Sprintf("by %d bytes", need-103)) {
-		t.Fatalf("failed %v: %q", r.failed, r.message)
+	if !failed || !strings.Contains(message, fmt.Sprintf("%d bytes", need)) || !strings.Contains(message, fmt.Sprintf("by %d bytes", need-103)) {
+		t.Fatalf("failed %v: %q", failed, message)
 	}
 	entries, err := os.ReadDir(long)
 	if err != nil || len(entries) != 0 {

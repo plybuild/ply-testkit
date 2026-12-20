@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/plybuild/ply-testkit/internal/testsupport"
 )
 
 func TestIsolateUsesPhysicalPathsAndRestoresEnvironment(t *testing.T) {
-	dir := t.TempDir()
+	dir := testsupport.PhysicalPath(t, t.TempDir())
 	init := exec.Command("git", "init", "-q", dir)
 	init.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "GIT_CONFIG_NOSYSTEM=1"}
 	if out, err := init.CombinedOutput(); err != nil {
@@ -20,8 +22,13 @@ func TestIsolateUsesPhysicalPathsAndRestoresEnvironment(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
+	// Isolate creates its root in GOTMPDIR, which differs from TMPDIR.
+	otherTemp := filepath.Join(dir, "tmp")
+	if err := os.Mkdir(otherTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("GOTMPDIR", link)
-	t.Setenv("TMPDIR", link)
+	t.Setenv("TMPDIR", otherTemp)
 	t.Setenv("HOME", dir)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "gitconfig"))
 	t.Setenv("GIT_AUTHOR_NAME", "inherited")
@@ -47,7 +54,10 @@ func TestIsolateUsesPhysicalPathsAndRestoresEnvironment(t *testing.T) {
 		}
 		resolved, err := filepath.EvalSymlinks(root)
 		if err != nil || root != resolved || !filepath.IsAbs(root) {
-			t.Fatalf("physical root %q, %v", resolved, err)
+			t.Fatalf("root %q resolves to %q, %v", root, resolved, err)
+		}
+		if parent := filepath.Dir(root); parent != dir {
+			t.Errorf("root %q is in %q, want the physical GOTMPDIR %q", root, parent, dir)
 		}
 		for _, key := range []string{"TMPDIR", "GOTMPDIR"} {
 			if got := os.Getenv(key); got != root {
@@ -86,8 +96,10 @@ func TestIsolateUsesPhysicalPathsAndRestoresEnvironment(t *testing.T) {
 			}
 		}
 	})
-	if got := os.Getenv("GIT_AUTHOR_NAME"); got != "inherited" || os.Getenv("HOME") != dir || os.Getenv("GOTMPDIR") != link {
-		t.Fatal("environment not restored")
+	for key, want := range map[string]string{"GIT_AUTHOR_NAME": "inherited", "HOME": dir, "GOTMPDIR": link, "TMPDIR": otherTemp} {
+		if got := os.Getenv(key); got != want {
+			t.Errorf("after Isolate %s=%q, want %q", key, got, want)
+		}
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("isolated directory still present: %v", err)

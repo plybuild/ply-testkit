@@ -1,4 +1,8 @@
 // Package fakecmd provides executable fixtures backed by the running test binary.
+//
+// Every call of a fixture runs the test binary. When GORACE is unset, the
+// fixture sets GORACE=atexit_sleep_ms=0 for that call, so a test binary built
+// with the race detector does not sleep for a second before the call exits.
 package fakecmd
 
 import (
@@ -68,6 +72,7 @@ func New(t testing.TB, reply Reply) *Command {
 	if dir, ok := os.LookupEnv("GOCOVERDIR"); ok {
 		defaults = append(defaults, "GOCOVERDIR="+dir)
 	}
+	defaults = append(defaults, "GORACE=atexit_sleep_ms=0")
 	for _, entry := range defaults {
 		key, value, _ := strings.Cut(entry, "=")
 		script += "if [ \"${" + key + "+x}\" != x ]; then export " + key + "=" + quote(value) + "; fi\n"

@@ -72,9 +72,7 @@ func configure(root, ceiling string, set setter, mark bool) error {
 			}
 		}
 	}
-	if err := pinGoEnvironment(set); err != nil {
-		return err
-	}
+	defaults := callerGoDefaults()
 	for key, rel := range map[string]string{
 		"XDG_CONFIG_HOME": ".config",
 		"XDG_STATE_HOME":  ".local/state",
@@ -112,6 +110,9 @@ func configure(root, ceiling string, set setter, mark bool) error {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("disable telemetry in test home: %w: %s", err, out)
 	}
+	if err := pinGoEnvironment(set, defaults); err != nil {
+		return err
+	}
 	if mark {
 		value, err := isolation.Mark(root, ceiling)
 		if err != nil {
@@ -122,11 +123,33 @@ func configure(root, ceiling string, set setter, mark bool) error {
 	return nil
 }
 
-// Read effective values before changing HOME or XDG_CONFIG_HOME, including
-// settings persisted with go env -w and platform-specific cache defaults.
-func pinGoEnvironment(set setter) error {
+// callerGoDefaults derives the caller's Go defaults from the inherited home,
+// as the go command does, without running a Go command there.
+func callerGoDefaults() map[string]string {
+	defaults := map[string]string{"GOENV": "off", "GOCACHE": "off"}
+	if dir, err := os.UserConfigDir(); err == nil {
+		defaults["GOENV"] = filepath.Join(dir, "go", "env")
+	}
+	if dir, err := os.UserCacheDir(); err == nil {
+		defaults["GOCACHE"] = filepath.Join(dir, "go-build")
+	}
+	if dir, err := os.UserHomeDir(); err == nil {
+		defaults["GOPATH"] = filepath.Join(dir, "go")
+	}
+	return defaults
+}
+
+// pinGoEnvironment keeps the caller's effective GOENV, GOCACHE, GOPATH and
+// GOMODCACHE, including settings persisted with go env -w. It runs go in the
+// isolated home with telemetry off, reading the caller's environment file.
+func pinGoEnvironment(set setter, defaults map[string]string) error {
+	if os.Getenv("GOENV") == "" {
+		if err := set("GOENV", defaults["GOENV"]); err != nil {
+			return err
+		}
+	}
 	var missing []string
-	for _, key := range []string{"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"} {
+	for _, key := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} {
 		if os.Getenv(key) == "" {
 			missing = append(missing, key)
 		}
@@ -134,7 +157,9 @@ func pinGoEnvironment(set setter) error {
 	if len(missing) == 0 {
 		return nil
 	}
-	args := append([]string{"env", "-json"}, missing...)
+	// The isolated home has its own defaults, so -changed reports exactly the
+	// values set in the caller's environment file.
+	args := append([]string{"env", "-json", "-changed"}, missing...)
 	cmd := exec.Command("go", args...)
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
 	data, err := cmd.Output()
@@ -148,7 +173,10 @@ func pinGoEnvironment(set setter) error {
 	for _, key := range missing {
 		value, ok := values[key]
 		if !ok {
-			return fmt.Errorf("go env omitted %s", key)
+			value = defaults[key]
+		}
+		if gopath := filepath.SplitList(os.Getenv("GOPATH")); !ok && key == "GOMODCACHE" && len(gopath) > 0 {
+			value = filepath.Join(gopath[0], "pkg", "mod")
 		}
 		if err := set(key, value); err != nil {
 			return err

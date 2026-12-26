@@ -131,29 +131,74 @@ func TestIsolatePreservesEffectiveGoEnvironment(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(config, []byte("GOMODCACHE="+filepath.Join(dir, "modules")+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	keys := []string{"GOCACHE", "GOPATH", "GOENV", "GOMODCACHE"}
 	goEnv := func() string {
 		t.Helper()
-		out, err := exec.Command("go", "env", "GOCACHE", "GOPATH", "GOENV", "GOMODCACHE").CombinedOutput()
+		out, err := exec.Command("go", append([]string{"env"}, keys...)...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("go env: %v: %s", err, out)
 		}
 		return string(out)
 	}
-	before := goEnv()
+	for name, setting := range map[string]string{
+		"module cache": "GOMODCACHE=" + filepath.Join(dir, "modules"),
+		"path":         "GOPATH=" + filepath.Join(dir, "gopath"),
+	} {
+		if err := os.WriteFile(config, []byte(setting+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := goEnv()
+		t.Run(name, func(t *testing.T) {
+			Isolate(t)
+			mode, err := exec.Command("go", "env", "GOTELEMETRY").Output()
+			if err != nil || strings.TrimSpace(string(mode)) != "off" {
+				t.Errorf("isolated telemetry mode %q, %v", mode, err)
+			}
+			if got := goEnv(); got != before {
+				t.Errorf("go env changed from %q to %q", before, got)
+			}
+			// Commands started with their own GOPATH keep the caller's caches.
+			var pinned strings.Builder
+			for _, key := range keys {
+				pinned.WriteString(os.Getenv(key) + "\n")
+			}
+			if got := pinned.String(); got != before {
+				t.Errorf("pinned environment %q, want %q", got, before)
+			}
+		})
+	}
+}
+
+func TestIsolateWritesNothingInInheritedHome(t *testing.T) {
+	caller := testsupport.PhysicalPath(t, t.TempDir())
+	t.Setenv("HOME", caller)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(caller, ".config"))
+	for _, key := range []string{"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	t.Run("isolated", func(t *testing.T) {
 		Isolate(t)
-		mode, err := exec.Command("go", "env", "GOTELEMETRY").Output()
-		if err != nil || strings.TrimSpace(string(mode)) != "off" {
-			t.Errorf("isolated telemetry mode %q, %v", mode, err)
-		}
-		if got := goEnv(); got != before {
-			t.Errorf("go env changed from %q to %q", before, got)
-		}
 	})
+
+	// Every Go command started during isolation has returned. A telemetry
+	// sidecar started with the inherited home would have created its files
+	// before the command that started it returned.
+	err := filepath.WalkDir(caller, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path != caller {
+			t.Errorf("isolation wrote %s in the inherited home", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestIsolateIgnoresUnavailableInheritedToolchain(t *testing.T) {

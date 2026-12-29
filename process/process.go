@@ -28,7 +28,15 @@ type Group struct {
 	state  *os.ProcessState
 	err    error
 
-	gone bool // WaitGone saw the group disappear; guarded by registry
+	gone  bool // WaitGone saw the group disappear; guarded by registry
+	watch *groupWatch
+}
+
+type groupWatch struct {
+	pid      int
+	lifetime *os.File
+	exited   chan struct{}
+	retired  bool
 }
 
 // registry maps the process group ID of each Group to the Group until its
@@ -56,8 +64,9 @@ var registry = struct {
 // cmd.Wait. To read output after the leader exits, use a file or your own
 // end of os.Pipe.
 //
-// Descendants must stay in the group. A descendant that leaves it with
-// setsid is not detected, even when it keeps a pipe open. On Linux,
+// On macOS, the group is also killed if the test binary exits without
+// running cleanup. Descendants must stay in the group. A descendant that
+// leaves it with setsid is not detected, even when it keeps a pipe open. On Linux,
 // orphaned children need a reaping init process. Once the leader is reaped
 // and the last member has exited, the system may reuse the group ID.
 // Cleanup skips the kill when WaitGone has already seen the group
@@ -87,9 +96,14 @@ func Start(t testing.TB, cmd *exec.Cmd) *Group {
 		t.Fatalf("start process group: %v", err)
 	}
 	g := &Group{t: t, pgid: cmd.Process.Pid, kill: syscall.Kill, exited: make(chan struct{})}
+	watch, err := startGroupWatch(g.pgid)
+	g.watch = watch
 	register(g)
 	go g.reap(cmd)
 	t.Cleanup(g.cleanup)
+	if err != nil {
+		t.Fatalf("start watchdog for group %d: %v", g.pgid, err)
+	}
 	return g
 }
 
@@ -110,6 +124,14 @@ func (g *Group) cleanup() {
 	}
 	if g.err != nil {
 		t.Errorf("wait for group leader %d: %v", g.pgid, g.err)
+	}
+	if g.watch != nil {
+		select {
+		case <-g.watch.exited:
+		case <-reaped.C:
+			t.Errorf("group %d watchdog not reaped within 10s", g.pgid)
+			return
+		}
 	}
 	waitGroupGone(t, g, 10*time.Second)
 }
@@ -144,7 +166,10 @@ func (g *Group) isGone() bool {
 func (g *Group) stop() (string, error) {
 	registry.Lock()
 	defer registry.Unlock()
-	if g.gone {
+	if g.watch != nil && g.watch.lifetime != nil {
+		defer g.watch.closeLifetime()
+	}
+	if g.gone || (g.watch != nil && g.watch.retired) {
 		return "SIGKILL skipped: group already gone", nil
 	}
 	if err := g.kill(-g.pgid, syscall.SIGKILL); err != nil {
@@ -160,6 +185,28 @@ func (g *Group) stop() (string, error) {
 	return "SIGKILL sent", nil
 }
 
+func (w *groupWatch) closeLifetime() {
+	_ = w.lifetime.Close()
+	w.lifetime = nil
+}
+
+func (g *Group) retireWatch() error {
+	w := g.watch
+	if w == nil || w.lifetime == nil || !g.Exited() {
+		return nil
+	}
+	alone, err := w.onlyMember(g.pgid)
+	if err != nil || !alone {
+		return err
+	}
+	if _, err := w.lifetime.WriteString("done\n"); err != nil {
+		return err
+	}
+	w.retired = true
+	w.closeLifetime()
+	return nil
+}
+
 // reap is the only caller of cmd.Wait. With file stdio exec copies nothing,
 // so Wait returns as soon as the leader is reaped.
 func (g *Group) reap(cmd *exec.Cmd) {
@@ -170,6 +217,11 @@ func (g *Group) reap(cmd *exec.Cmd) {
 	}
 	g.state = cmd.ProcessState
 	close(g.exited)
+	if g.watch != nil {
+		registry.Lock()
+		_ = g.retireWatch()
+		registry.Unlock()
+	}
 }
 
 // Wait returns the leader's state once cmd.Wait has returned, which it does
@@ -243,8 +295,14 @@ func waitFor(t testing.TB, pgid int, limit time.Duration, kill func(pid int, sig
 			return true, "group marked gone"
 		}
 		probe = kill(-pgid, 0)
-		if g := registry.groups[pgid]; g != nil && errors.Is(probe, syscall.ESRCH) {
-			g.gone = true
+		if registered := registry.groups[pgid]; registered != nil {
+			if errors.Is(probe, syscall.ESRCH) {
+				registered.gone = true
+			} else if probe == nil && g == nil {
+				if err := registered.retireWatch(); err != nil {
+					probe = fmt.Errorf("retire watchdog: %w", err)
+				}
+			}
 		}
 		switch {
 		case probe == nil:

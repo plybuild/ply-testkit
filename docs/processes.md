@@ -6,7 +6,7 @@
 
 Stdin, stdout and stderr must be nil or an `*os.File`, such as a file in `t.TempDir()` or an end of `os.Pipe`. Pipes from `cmd.StdoutPipe` and the other pipe methods close when the leader is reaped, so read output after the exit from a file or your own end of `os.Pipe`.
 
-Cleanup kills the group and verifies it is gone. A descendant that leaves the group with `setsid` is not detected. `WaitGone(t, pgid, limit)` waits, without signalling, until a group the program under test started is gone.
+Cleanup kills the group and verifies it is gone. On macOS, the group is also killed if the test binary exits without running cleanup. A descendant that leaves the group with `setsid` is outside this cleanup. `WaitGone(t, pgid, limit)` waits, without signalling, until the group is gone.
 
 In `TestMain`, call `RejectReexec("serve")` before `m.Run()` to reject that application command if the program starts its own test binary.
 

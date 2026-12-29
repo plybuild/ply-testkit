@@ -56,6 +56,75 @@ func TestCleanupRemovesWholeGroup(t *testing.T) {
 	}
 }
 
+func TestStartPreservesArgvEnvironmentAndFiles(t *testing.T) {
+	first, second := extraFile(t, "first"), extraFile(t, "second")
+	cmd := testsupport.TestCommand(t.Context(), "TestReadStartCommandInputs")
+	cmd.Cancel = nil
+	cmd.Args[0] = "caller-selected-argv0"
+	cmd.Env = testsupport.Env([]string{"TEST_READ_START_INPUTS=1", "TEST_START_VALUE=one two"})
+	cmd.ExtraFiles = []*os.File{first, second}
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	g := Start(t, cmd)
+	if state := g.Wait(10 * time.Second); !state.Success() {
+		t.Fatalf("leader %d: %v", cmd.Process.Pid, state)
+	}
+}
+
+func extraFile(t *testing.T, content string) *os.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func TestReadStartCommandInputs(t *testing.T) {
+	if os.Getenv("TEST_READ_START_INPUTS") != "1" {
+		t.Skip("helper test")
+	}
+	if os.Args[0] != "caller-selected-argv0" {
+		t.Fatalf("argv[0] = %q", os.Args[0])
+	}
+	wantEnv := testsupport.Env([]string{"TEST_READ_START_INPUTS=1", "TEST_START_VALUE=one two"})
+	if env := os.Environ(); !slices.Equal(env, wantEnv) {
+		t.Fatalf("environment = %q, want %q", env, wantEnv)
+	}
+	for i, want := range []string{"first", "second"} {
+		f := os.NewFile(uintptr(3+i), want)
+		data, err := io.ReadAll(f)
+		f.Close()
+		if err != nil || string(data) != want {
+			t.Fatalf("fd %d read %q, %v, want %q", 3+i, data, err, want)
+		}
+	}
+}
+
+func TestWaitGoneWaitsForDescendantAfterLeaderExit(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	cmd := exec.Command("sh", "-c", `cat <&3 &`)
+	cmd.ExtraFiles = []*os.File{r}
+	Start(t, cmd).Wait(10 * time.Second)
+	message, failed := testsupport.CatchFatal(t, func(t testing.TB) {
+		WaitGone(t, cmd.Process.Pid, 0)
+	})
+	if !failed || !strings.Contains(message, "group still exists") {
+		t.Fatalf("WaitGone with blocked descendant: failed %v: %q", failed, message)
+	}
+	w.Close()
+	WaitGone(t, cmd.Process.Pid, 10*time.Second)
+}
+
 // waitForZombie waits until pid has exited without reaping it.
 func waitForZombie(t *testing.T, pid int) {
 	t.Helper()
